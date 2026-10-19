@@ -2,7 +2,7 @@
 
 > Yihao Jiang
 
-I try to use the wording from the slides, if possible.
+I tried to use the wording from the slides, if possible.
 
 ## Q1
 
@@ -33,67 +33,65 @@ I do not agree. P2P peers request service from other peers, provide service in r
 ## Q3
 
 - Reliable data transfer: TCP does, it assures no error, no loss or duplicates and proper order. UDP does not.
-- Throughput: UDP is better, with no congestion control. But this metric actually depends on other layers.
-- Timing: UDP is better because it tolerates packet loss. But latency optimization still depends on other layers.
-- Security: Neither. It is implemented in application layer via TLS.
+- Throughput: UDP has no congestion control, so local throughput may seem better. But no throughput is assured in TCP or UDP.
+- Timing: UDP does not handshake. It also overlooks packet loss. So UDP is faster in some applications. But delay is also not assured in TCP or UDP.
+- Security: TCP may be better. TLS is implemented over TCP. But no security provided by plain TCP or UDP.
 
 ## Q4
 
 ### (i)
 
-With store-and-forward switching, each of the three links adds transmission delay $L/R_i$ and propagation delay $d_i/s_i$. Each of the two switches adds $d_{\text{proc}}$. With no queuing delay,
+Assume switches store and forward packets and there is no queueing delay. The end-to-end delay is:
 
 $$
-d_{\text{end-end}}=\sum_{i=1}^{3}\left(\frac{L}{R_i}+\frac{d_i}{s_i}\right)+2d_{\text{proc}}.
+d=\sum_{i=1}^{3}\left(\frac{L}{R_i}+\frac{d_i}{s_i}\right)+2d_{\text{proc}}.
 $$
 
-For $L=1500\times8=12{,}000$ bits, each transmission takes $12{,}000/(2\times10^6)=6$ ms. Total propagation delay is
+Substituting the given values,
 
 $$
-\frac{(5000+4000+1000)\times10^3}{2.5\times10^8}=40\text{ ms}.
-$$
-
-Thus,
-
-$$
-d_{\text{end-end}}=3\times6+40+2\times3=\boxed{64\text{ ms}}.
+d=3\times\frac{1500\,\text{bytes}\times8\,\text{bits/byte}}{2\,\text{Mbps}}+\frac{5000\,\text{km}+4000\,\text{km}+1000\,\text{km}}{2.5\times10^8\,\text{m/s}}+2\times3\,\text{ms}=64\,\text{ms}.
 $$
 
 ### (ii)
 
-Ignoring propagation and processing delays as in the given formula, the first packet takes $NL/R$. Each link takes $L/R$ to transmit a packet, so each following packet arrives $L/R$ later:
+Apart from the first packet, each following packet arrives $L/R$ later:
 
 $$
-d_{\text{total}}=\frac{NL}{R}+(P-1)\frac{L}{R}=\boxed{(N+P-1)\frac{L}{R}}.
+d=\frac{NL}{R}+\frac{(P-1)L}{R}=(N+P-1)\frac{L}{R}.
 $$
 
 ## Q5
 
 ### (a)
 
-Each transmission takes $L/R$ seconds. The packets wait for $0,1,\ldots,N-1$ preceding transmissions, respectively, so their average queuing delay is
+A packet is expected to have $(N-1)/2$ packets ahead of it, so the average queuing delay is
 
 $$
-\overline{d}_{\text{queue}}=\frac{1}{N}\sum_{k=0}^{N-1}\frac{kL}{R}=\boxed{\frac{(N-1)L}{2R}}.
+d=\frac{(N-1)L}{2R}.
 $$
 
 ### (b)
 
-Each batch finishes transmission in $NL/R$ seconds, exactly when the next batch arrives. The waiting times repeat, so the average remains $\boxed{(N-1)L/(2R)}$.
+$LN/R$ seconds are just enough for the last batch to finish, so we still have
+
+$$
+d=\frac{(N-1)L}{2R}.
+$$
 
 ## Q6
 
 ### (i)
 
-**(a)** `http://gaia.cs.umass.edu/cs453/index.html`, from `Host: gaia.cs.umass.edu` and the request path `/cs453/index.html`.
+**(a)** `gaia.cs.umass.edu/cs453/index.html`, from the request line and `Host` header. One cannot know it is HTTP or HTTPS.
 
 **(b)** HTTP/1.1, from the request line.
 
 **(c)** Persistent, from `Connection:keep-alive`.
 
-**(d)** Cannot be determined from the HTTP message; the source IP address is in the IP header.
+**(d)** It cannot be determined from this HTTP message.
 
-**(e)** Netscape 7.2, from `Netscape/7.2` in `User-Agent`. The server can send different versions of the same object for different browser types.
+**(e)** Netscape 7.2, from `User-Agent`. The server can send different versions of the same object for different browser types.
 
 ### (ii)
 
@@ -101,91 +99,76 @@ The server creates a unique ID and a backend database entry, and sends the ID us
 
 ## Q7
 
-Using the homework's 15 Mbps access link, the transmission time per object is
-
-$$
-\Delta=\frac{850{,}000}{15\times10^6}\approx0.056667\text{ s}.
-$$
-
-Response time is the 3-second Internet delay plus access delay $\Delta/(1-\Delta\beta)$; LAN delay is neglected.
-
 ### (a)
 
-With $\beta=16$ objects/s,
+The Internet delay is $d_{\text{Internet}}=3\text{ s}$, $\beta=16\text{ s}^{-1}$, and $\Delta=850{,}000\text{ bits}/(15\text{ Mbps})\approx0.056667\text{ s}$.
 
 $$
-d_{\text{total}}=3+\frac{\Delta}{1-16\Delta}\approx\boxed{3.607\text{ s}}.
+d_{\text{total}}=d_{\text{Internet}}+\frac{\Delta}{1-\beta\Delta}=3\text{ s}+\frac{0.056667\text{ s}}{1-(16\text{ s}^{-1})(0.056667\text{ s})}\approx3.607\text{ s}.
 $$
 
 ### (b)
 
-40% of requests are satisfied at origin servers; 60% are satisfied at the cache. Thus, $\beta=0.4\times16=6.4$ objects/s, and
+The miss rate is $0.4$, so $\beta=0.4\times16=6.4\text{ s}^{-1}$; $d_{\text{Internet}}$ and $\Delta$ are unchanged, and the cache delay is $d_{\text{cache}}\approx0\text{ s}$.
 
 $$
-d_{\text{total}}=0.4\left(3+\frac{\Delta}{1-6.4\Delta}\right)+0.6(0)
-\approx\boxed{1.236\text{ s}}.
+d_{\text{total}}=0.4\left(d_{\text{Internet}}+\frac{\Delta}{1-\beta\Delta}\right)+0.6d_{\text{cache}}=0.4\left(3\text{ s}+\frac{0.056667\text{ s}}{1-(6.4\text{ s}^{-1})(0.056667\text{ s})}\right)+0.6(0\text{ s})\approx1.236\text{ s}.
 $$
 
 ## Q8
 
-Let $D_{\text{DNS}}=\sum_{i=1}^{n}RTT_i$.
-
 ### (i)
 
-One RTT initiates the TCP connection; one RTT carries the HTTP request and response. Including DNS lookup,
+The DNS delay is $\sum_{i=1}^{n}RTT_i$, TCP setup takes $RTT_0$, and the HTTP request/response takes $RTT_0$.
 
 $$
-\boxed{T=D_{\text{DNS}}+2RTT_0}.
+T=\sum_{i=1}^{n}RTT_i+2RTT_0.
 $$
 
 ### (ii)
 
-The base HTML takes $D_{\text{DNS}}+2RTT_0$. The eight referenced objects are then requested from the same server.
-
-**(a)** Non-persistent HTTP requires two RTTs per object:
+**(a)** Each non-persistent connection takes $2RTT_0$.
 
 $$
-T=D_{\text{DNS}}+2RTT_0+8(2RTT_0)=\boxed{D_{\text{DNS}}+18RTT_0}.
+T=\sum_{i=1}^{n}RTT_i+2RTT_0+8(2RTT_0)=\sum_{i=1}^{n}RTT_i+18RTT_0.
 $$
 
-**(b)** Five parallel connections give two batches: five objects, then three:
+**(b)** The eight objects take $\lceil8/5\rceil=2$ batches.
 
 $$
-T=D_{\text{DNS}}+2RTT_0+2(2RTT_0)=\boxed{D_{\text{DNS}}+6RTT_0}.
+T=\sum_{i=1}^{n}RTT_i+2RTT_0+\left\lceil\frac{8}{5}\right\rceil(2RTT_0)=\sum_{i=1}^{n}RTT_i+6RTT_0.
 $$
 
-**(c)** The server leaves the connection open. With pipelining, the client sends all eight requests without waiting for individual responses, taking one additional RTT:
+**(c)** The eight requests are sent without waiting for responses and take one additional $RTT_0$.
 
 $$
-T=D_{\text{DNS}}+2RTT_0+RTT_0=\boxed{D_{\text{DNS}}+3RTT_0}.
+T=\sum_{i=1}^{n}RTT_i+2RTT_0+RTT_0=\sum_{i=1}^{n}RTT_i+3RTT_0.
 $$
 
 ## Q9
 
 ### (a)
 
-Send to all peers simultaneously at rate $u_s/N$ each. Since $u_s/N\leq d_{\min}$ and the total rate is $N(u_s/N)=u_s$, this is feasible:
+Send to all peers simultaneously at rate $u_s/N$ each.
+
+$u_s/N\leq d_{\min}$ satisfies every peer's download limit, and $N(u_s/N)=u_s$ satisfies the server's upload limit.
 
 $$
-T=\frac{F}{u_s/N}=\boxed{\frac{NF}{u_s}}.
+T=\frac{F}{u_s/N}=\frac{NF}{u_s}.
 $$
 
 ### (b)
 
-Send to all peers simultaneously at rate $d_{\min}$ each. Every peer supports this rate, and $u_s/N\geq d_{\min}$ gives $Nd_{\min}\leq u_s$:
+Send to all peers simultaneously at rate $d_{\min}$ each.
+
+Every peer supports this rate, and $u_s/N\geq d_{\min}$ gives $Nd_{\min}\leq u_s$, satisfying the server's upload limit.
 
 $$
-T=\boxed{\frac{F}{d_{\min}}}.
+T=\frac{F}{d_{\min}}.
 $$
 
 ### (c)
 
-Server transmission: uploading $N$ file copies takes at least $NF/u_s$.
+When $u_s/N\leq d_{\min}$, use scheme (a), otherwise use scheme (b), then this $\max\{\frac{NF}{u_s},\frac{F}{d_{\min}}\}$ can be achieved.
 
-Client download: the slowest peer takes at least $F/d_{\min}$.
-
-Both bounds must hold. In (a), $NF/u_s\geq F/d_{\min}$; in (b), the inequality is reversed. Each scheme achieves the larger bound, so
-
-$$
-\boxed{T_{\min}=\max\left\{\frac{NF}{u_s},\frac{F}{d_{\min}}\right\}}.
-$$
+Because server needs at least $\frac{NF}{u_s}$, the slowest peer needs at least $\frac{F}{d_{\min}}$, this $\max\{\frac{NF}{u_s},\frac{F}{d_{\min}}\}$ is the minimum distribution time.
