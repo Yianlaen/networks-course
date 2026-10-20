@@ -1,2 +1,21 @@
+# Course reference materials
 homework_1/cs305_homework1_2026.pdf
 lecture/
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local virtual environments
+.venv/
+venv/
+
+# Local editor and OS files
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
