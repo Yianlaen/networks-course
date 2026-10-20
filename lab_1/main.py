@@ -19,7 +19,16 @@ def parse_range(value, length):
     # Task 4: Parse the Range field value (or None) for a file of length bytes.
     # Return None for an ordinary GET, or (status, start, end) for a range response.
     # Follow the precedence rules in Section 4.1. Returning None allows Task 2 to be completed first.
-    return None
+    match = re.fullmatch(r"bytes=([0-9]+)-([0-9]*)", value or "", re.IGNORECASE)
+    if match is None:
+        return None
+    start = int(match[1].lstrip("0") or "0")
+    end = int(match[2].lstrip("0") or "0") if match[2] else None
+    if end is not None and start > end:
+        return None
+    if start >= length:
+        return 416, start, end
+    return 206, start, min(end, length - 1) if end is not None else length - 1
     # END TODO T4_RANGE
 
 
@@ -33,7 +42,22 @@ def task2_data_handler(server: HTTPServer, request: HTTPRequest, response: HTTPR
     # Task 2: Handle file GET/HEAD requests using the validated path above.
     # Read the file as bytes; use response.set_content/add_header to set the required type and length.
     # Task 4: Use parse_range to implement range responses and Content-Range. Ignore Range for HEAD.
-    raise NotImplementedError("TODO Task 2 / Task 4")
+    content = path.read_bytes()
+    content_type = {
+        ".txt": "text/plain", ".html": "text/html", ".js": "application/javascript",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    }.get(path.suffix, "application/octet-stream")
+    selected_range = parse_range(request.get_header("Range"), len(content)) if request.method == "GET" else None
+    if selected_range is None:
+        response.set_content(200, content, content_type, request.method == "HEAD")
+    else:
+        status, start, end = selected_range
+        if status == 416:
+            response.set_content(416)
+            response.add_header("Content-Range", f"bytes */{len(content)}")
+        else:
+            response.set_content(206, content[start:end + 1], content_type)
+            response.add_header("Content-Range", f"bytes {start}-{end}/{len(content)}")
     # END TODO T2_T4_FILE
 
 
@@ -42,7 +66,21 @@ def task3_json_handler(server: HTTPServer, request: HTTPRequest, response: HTTPR
     # Task 3: Update response for GET, HEAD, and POST; no return value is required.
     # Read bytes with request.read_message_body(), validate JSON, and maintain server.task3_data.
     # Preserve the stored value after an invalid submission. Use response.set_content as needed.
-    raise NotImplementedError("TODO Task 3")
+    if request.method == "POST":
+        body = request.read_message_body()
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            response.set_content(400)
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("data"), str):
+            response.set_content(400)
+            return
+        server.task3_data = data["data"]
+        response.set_content(200)
+    else:
+        content = json.dumps({"data": server.task3_data}, ensure_ascii=False).encode("utf-8")
+        response.set_content(200, content, "application/json", request.method == "HEAD")
     # END TODO T3_JSON
 
 

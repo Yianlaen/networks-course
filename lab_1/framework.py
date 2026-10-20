@@ -36,21 +36,63 @@ class HTTPRequest:
         # Task 1: Read and parse the request headers from self.socket; no return value is required.
         # Set method, request_target, http_version, headers, and body_length; keep any body bytes in buffer.
         # Use HTTPHeader, the limits in config, BadRequest, and IncompleteRequest as specified.
-        raise NotImplementedError("TODO Task 1 read_headers")
+        while b"\r\n\r\n" not in self.buffer:
+            chunk = self.socket.recv(4096)
+            if not chunk:
+                raise IncompleteRequest()
+            self.buffer.extend(chunk)
+            if b"\r\n\r\n" not in self.buffer and len(self.buffer) >= config.HEADER_LIMIT:
+                raise BadRequest()
+        header_end = self.buffer.index(b"\r\n\r\n") + 4
+        if header_end > config.HEADER_LIMIT:
+            raise BadRequest()
+        lines = self.buffer[:header_end - 4].decode("iso-8859-1").split("\r\n")
+        del self.buffer[:header_end]
+        parts = lines[0].split(" ")
+        if len(parts) != 3 or not all(parts) or parts[2] != "HTTP/1.1":
+            raise BadRequest()
+        self.method, self.request_target, self.http_version = parts
+        for line in lines[1:]:
+            if ":" not in line:
+                raise BadRequest()
+            name, value = line.split(":", 1)
+            self.headers.append(HTTPHeader(name, value.strip(" \t")))
+        if not self.get_header("Host"):
+            raise BadRequest()
+        length = self.get_header("Content-Length")
+        if length is not None:
+            if not re.fullmatch(r"[0-9]+", length):
+                raise BadRequest()
+            try:
+                self.body_length = int(length.lstrip("0") or "0")
+            except ValueError:
+                raise BadRequest()
+            if self.body_length > config.BODY_LIMIT:
+                raise BadRequest()
         # END TODO T1_HEADERS
 
     def get_header(self, key):
         # BEGIN TODO T1_LOOKUP
         # Task 1: Look up key in self.headers using a case-insensitive field-name comparison.
         # Return the field value as str, or None if the field is absent.
-        raise NotImplementedError("TODO Task 1 get_header")
+        for header in self.headers:
+            if header.name.lower() == key.lower():
+                return header.value
+        return None
         # END TODO T1_LOOKUP
 
     def read_message_body(self) -> bytes:
         # BEGIN TODO T1_BODY
         # Task 1: Read the complete body using self.socket, self.buffer, and self.body_length; return bytes.
         # Include buffered bytes, handle an empty body, and raise IncompleteRequest on premature EOF.
-        raise NotImplementedError("TODO Task 1 read_message_body")
+        while len(self.buffer) < self.body_length:
+            chunk = self.socket.recv(self.body_length - len(self.buffer))
+            if not chunk:
+                raise IncompleteRequest()
+            self.buffer.extend(chunk)
+        body = bytes(self.buffer[:self.body_length])
+        del self.buffer[:self.body_length]
+        return body
         # END TODO T1_BODY
 
 
@@ -86,7 +128,12 @@ class HTTPResponse:
         # Task 1: Send self.http_version, status_code, reason, headers, and body through self.socket.
         # Format and send the complete HTTP response as specified; body is already empty for HEAD.
         # Use add_header as needed. No return value is required.
-        raise NotImplementedError("TODO Task 1 write_all")
+        self.add_header("Connection", "close")
+        if not any(header.name.lower() == "content-length" for header in self.headers):
+            self.add_header("Content-Length", len(self.body))
+        lines = [f"{self.http_version} {self.status_code} {self.reason}"]
+        lines.extend(f"{header.name}: {header.value}" for header in self.headers)
+        self.socket.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1") + self.body)
         # END TODO T1_WRITE
 
 
