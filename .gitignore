@@ -1,7 +1,6 @@
 # Course reference materials
-homework_1/cs305_homework1_2026.pdf
+homework_*/cs305_homework*.pdf
 lecture/
-homework_2/cs305_homework2_2026.pdf
 
 # Python bytecode and tool caches
 __pycache__/
