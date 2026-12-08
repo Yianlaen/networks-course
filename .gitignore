@@ -1,6 +1,7 @@
 # Course reference materials
 homework_*/cs305_homework*.pdf
 /lab_2/CS305 2026 Fall Lab Assignment 2.pdf
+*.mhtml
 lecture/
 
 # Python bytecode and tool caches
