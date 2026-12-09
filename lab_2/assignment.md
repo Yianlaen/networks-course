@@ -1,185 +1,463 @@
-# CS305 2026 Fall · Lab Assignment 2
+# CS305 A2 · RIPv2 / RIPng 模拟器（Release 20）
 
-在 GNS3 的 Alpine 节点 A1 上完成一个 Python 路由程序，让两侧的 Cisco C7200 路由器通过 A1 学到对方的 IPv4 和 IPv6 网段，并让 PC1 能 ping 通 PC2。IPv4 使用 RIPv2，IPv6 使用 RIPng，两种协议都要实现。
+[英文 OJ 快照](<../Network OJ.mhtml>) · [中文 OJ 快照](<../Network OJ CN.mhtml>) · [原始 RIP.py 框架](RIP_starter.py)
 
-本题面合并了课程 PDF《CS305 2026 Fall Lab Assignment 2》（2026-12-03）、Network OJ 的 Release 20 题面及其分配的实验实例。Part 2 截止时间为 **2026-12-15（第 15 周周二）17:00 前**，逾期不收。代码从课程提供的 [RIP.py](RIP.py) 开始。
+DDL: 2026/12/15 17:00:00
 
-| 作业部分 | 分值 | 验收方式 |
-| --- | ---: | --- |
-| Part 1 课堂实践 | 40 | 教师或 SA 现场验收 |
-| Part 2 双栈 RIP 程序 | 60 | OJ 启动 GNS3 实验台并评测 |
-| Part 2 实验报告 | 10 | 课程单独计分，符合 Lab 11 提前验收条件即可免交并得 10 分 |
+GNS3 · assignment · cs305
 
-合计 110 分，达到 100 分即计满分，超出部分不转入课程其他评分项。本次已完成课堂实践并取得报告免交资格，剩余提交项见文末。
+**CS305 Programming Assignment 2 (2026 Fall)**
 
-## Part 2 实验环境
+**Part 2: RIPv2 / RIPng Simulator**
 
-程序需要完成协议实现和 GNS3 互通验证两项任务。拓扑至少含三台支持 RIP 的路由器和一台连接两台路由器的 Alpine 主机。OJ 使用以下拓扑，PC1 和 PC2 是 VPCS，R1、R2、R3 是 Cisco C7200。
+- **Problem**: `CS305 A2 · RIPv2 / RIPng Simulator (Release 20)`
+- **Grading**: Online Judge (OJ)
+- **Submission**: submit the complete Python program in the OJ code submission area
+- **Maximum OJ code score**: 60 points
+- **Course report**: 10 points, submitted/graded separately according to course requirements; not part of the OJ code score
 
-```text
-PC1 ─── R1 ─── A1 ─── R3 ─── PC2
-         │
-         R2
+---
+
+## 1. Objective
+
+In the GNS3 lab, implement a RIPv2 and RIPng simulator on the **Alpine node A1** so that A1 can:
+
+1. Periodically construct and send valid RIPv2 / RIPng Response messages.
+2. Receive and parse RIPv2 / RIPng messages from routers.
+3. Maintain a local routing table from received route updates and install usable RIP routes into the kernel routing table.
+4. Maintain the RIP timeout timer and garbage-collection timer.
+5. Implement split horizon / poison reverse, so a route learned on an interface is never advertised back on the same interface with a reachable metric.
+
+A1 exchanges RIP messages with the C7200 routers R1 and R3. R2 is the third router, attached beside R1; it only learns routes.
+
+---
+
+## 2. Environment and Topology
+
+The lab is provided by GNS3:
+
+```
+PC1 ── R1 ── A1 ── R3 ── PC2
+              │
+              └── (R2 is attached beside R1)
 ```
 
-A1 的 `eth0` 连接 R1，`eth1` 连接 R3，程序在两个接口上收发 RIP。R2 接在 R1 的 `Ethernet1/1`，仅学习路由，没有下挂 PC。OJ 实验台已配置路由器地址、RIPv2、RIPng，以及 A1 的双栈地址和转发。示例项目中的 R2 也已配好。所有路由器的非直连前缀均须通过 RIP 动态学习，禁止手动添加静态路由。
+- **A1**: Alpine Linux, runs the Python program you submit.
+- **R1, R2, R3**: Cisco C7200 routers, with RIPv2 / RIPng enabled.
+- **PC1, PC2**: VPCS hosts used for end-to-end ping verification.
+- A1 has two NICs, connected to R1 and R3 respectively.
+- Router addresses, RIPv2 and RIPng are preconfigured by the lab.
+ **Do not configure static routes on routers to bypass RIP.**
 
-### 接口与地址
+### 2.1 IPv4 Addresses
 
-通用题面用占位符表示各接口的地址。实际值从所分配 GNS3 项目的节点标签或 OJ 启动参数读取。下表的「未列」表示题面未给出该接口的 IPv6 地址。
+| Device | Interface | Address |
+| --- | --- | --- |
+| PC1 | e0 | `<PC1-IP>/<PC1-LEN>`, gateway `<PC1-GW>` |
+| R1 | FastEthernet0/0 | `<R1-eth0-IP>/<LEN0>` (towards A1 eth0) |
+| R1 | Ethernet1/0 | `<R1-LAN-IP>/<LAN-LEN>` (towards PC1) |
+| R1 | Ethernet1/1 | `<R1-R2-IP>/<R2-LEN>` (towards R2) |
+| R2 | FastEthernet0/0 | `<R2-IP>/<R2-LEN>` |
+| A1 | eth0 | `<A1-eth0-IP>/<LEN0>` |
+| A1 | eth1 | `<A1-eth1-IP>/<LEN1>` |
+| R3 | FastEthernet0/1 | `<R3-eth0-IP>/<LEN1>` (towards A1 eth1) |
+| R3 | Ethernet1/0 | `<R3-LAN-IP>/<LAN-LEN>` (towards PC2) |
+| PC2 | e0 | `<PC2-IP>/<PC2-LEN>`, gateway `<PC2-GW>` |
 
-| 设备接口 | 对端 | IPv4 地址与前缀 | IPv6 地址与前缀 |
-| --- | --- | --- | --- |
-| PC1 `e0` | R1 | `<PC1-IP>/<PC1-LEN>`，网关 `<PC1-GW>` | `<PC1-IPv6>/<LAN-LEN6>` |
-| R1 `Ethernet1/0` | PC1 | `<R1-LAN-IP>/<LAN-LEN>` | `<R1-LAN-IPv6>/<LAN-LEN6>` |
-| R1 `FastEthernet0/0` | A1 | `<R1-eth0-IP>/<LEN0>` | `<R1-eth0-IPv6>/<LEN6-0>` |
-| A1 `eth0` | R1 | `<A1-eth0-IP>/<LEN0>` | `<A1-eth0-IPv6>/<LEN6-0>` |
-| A1 `eth1` | R3 | `<A1-eth1-IP>/<LEN1>` | `<A1-eth1-IPv6>/<LEN6-1>` |
-| R3 `FastEthernet0/1` | A1 | `<R3-eth0-IP>/<LEN1>` | `<R3-eth0-IPv6>/<LEN6-1>` |
-| R3 `Ethernet1/0` | PC2 | `<R3-LAN-IP>/<LAN-LEN>` | `<R3-LAN-IPv6>/<LAN-LEN6>` |
-| PC2 `e0` | R3 | `<PC2-IP>/<PC2-LEN>`，网关 `<PC2-GW>` | `<PC2-IPv6>/<LAN-LEN6>` |
-| R1 `Ethernet1/1` | R2 | `<R1-R2-IP>/<R2-LEN>` | 未列 |
-| R2 `FastEthernet0/0` | R1 | `<R2-IP>/<R2-LEN>` | 未列 |
+### 2.2 IPv6 Addresses
 
-### 启动方式与当前实例
+| Device | Interface | Address |
+| --- | --- | --- |
+| A1 | eth0 | `<A1-eth0-IPv6>/<LEN6-0>` |
+| A1 | eth1 | `<A1-eth1-IPv6>/<LEN6-1>` |
+| R1 | FastEthernet0/0 | `<R1-eth0-IPv6>/<LEN6-0>` |
+| R3 | FastEthernet0/1 | `<R3-eth0-IPv6>/<LEN6-1>` |
+| R1 | Ethernet1/0 | `<R1-LAN-IPv6>/<LAN-LEN6>` |
+| R3 | Ethernet1/0 | `<R3-LAN-IPv6>/<LAN-LEN6>` |
+| PC1 | e0 | `<PC1-IPv6>/<LAN-LEN6>` |
+| PC2 | e0 | `<PC2-IPv6>/<LAN-LEN6>` |
 
-评测脚本按接口顺序传参。程序必须保留以下选项，并使用参数提供的地址与前缀长度。
+### 2.3 Program Invocation
 
-| 参数 | 含义 |
-| --- | --- |
-| `-i IF0 IF1` | 两个接口的名称 |
-| `-n IP0 IP1`、`-p LEN0 LEN1` | 两个接口各自的 IPv4 地址、前缀长度 |
-| `-n6 IP6_0 IP6_1`、`-p6 LEN6_0 LEN6_1` | 两个接口各自的 IPv6 地址、前缀长度，供 RIPng 使用 |
-| `-t seconds`、`-s seconds` | 运行时间，`-s` 是 `-t` 的旧别名。`0` 为常驻模式，正数用于本地限时调试，结束时打印 `FINAL ROUTE TABLE` |
+The OJ passes the actual addresses according to the lab labels. Example:
 
-**当前实例 #1707** 的启动命令如下。OJ 为每位学生分配实例，页面提示首次进入实验台前先点 **Create GNS3 lab**。评测时平台持续抓取 A1 两个接口的报文，约 500 秒后读取程序输出，期间程序应保持运行。
-
-```bash
+```
 python3 sid.py \
-  -n 10.0.0.254 11.0.0.254 -i eth0 eth1 -p 8 8 \
-  -n6 2026::254 2027::254 -p6 64 64 -t 0
+  -n <A1-eth0-IP> <A1-eth1-IP> \
+  -i eth0 eth1 \
+  -p <LEN0> <LEN1> \
+  -n6 <A1-eth0-IPv6> <A1-eth1-IPv6> \
+  -p6 <LEN6-0> <LEN6-1> \
+  -t 0
 ```
 
-### 本地复现
+The following options must be preserved:
 
-1. GNS3 默认不附带 Alpine 镜像。将课程镜像 `alpine-srv6-final.qcow2` 放入 `~/GNS3/images/QEMU/`。PDF 标注镜像包含 Alpine 3.24.3、iproute2、Python 3，MD5 为 `feb4b636658622bb5860ab2ce0d40ca3`。
-2. 在 **Edit → Preferences → QEMU VMs → New** 选择该磁盘，设置两个网卡，将节点 A1 放到画布并接线。通过串行控制台登录，课程镜像的用户名是 `root`，密码是 `123456`。
-3. 从空白项目搭建时，按接口表配置路由器和两端 PC，在路由器上启用 RIPv2 和 RIPng。在 A1 配好两个接口并开启 IPv4 和 IPv6 转发。若复现上面的实例，可在新建的 A1 中执行下列命令。
+```
+-n   IPv4 addresses
+-i   interface names
+-p   IPv4 prefix lengths
+-t   run time; 0 means daemon mode
+-s   legacy alias of -t
+-n6  IPv6 addresses
+-p6  IPv6 prefix lengths
+```
 
-   ```sh
-   ip link set eth0 up
-   ip link set eth1 up
-   ip addr add 10.0.0.254/8 dev eth0
-   ip addr add 11.0.0.254/8 dev eth1
-   ip -6 addr add 2026::254/64 dev eth0
-   ip -6 addr add 2027::254/64 dev eth1
-   sysctl -w net.ipv4.ip_forward=1
-   sysctl -w net.ipv6.conf.all.forwarding=1
+---
+
+## 3. Required Work
+
+The OJ starter framework contains six TODOs. Submit the completed Python file in the code submission area.
+
+| TODO | Function / Location | Requirement |
+| --- | --- | --- |
+| TODO 1 | `build_ripv2_response()` | Build a RIPv2 Response: 4-byte header plus 20-byte route entries |
+| TODO 2 | `parse_ripv2()` | Validate the RIPv2 header, parse 20-byte entries, return `(cmd, version, entries)` |
+| TODO 3 | `RouteTable.update()` | Implement metric=16 withdrawal, same-next-hop refresh, and replacement by another next hop only when the metric is smaller |
+| TODO 4 | `RouteTable.expire()` | After timeout set metric=16 and start GC; delete after GC expiry |
+| TODO 5 | `_full_table_entries()` | Build per-interface advertisements: connected routes, learned routes, split horizon / poison reverse |
+| TODO 6 | RIPng-related | IPv6 paths in `build_ripng_response()`, `parse_ripng()`, and `open_rx()` |
+
+The `RIP.py` framework already provides:
+
+- command-line parsing;
+- IPv4/IPv6 address helpers;
+- `ip route` / `ip -6 route` kernel-route wrappers;
+- a transmit socket per interface;
+- `IP_PKTINFO` / `IPV6_PKTINFO` receive paths;
+- the main loop and process shutdown handling.
+
+You only need to complete the TODOs, but you may refactor the code as long as the CLI and required behavior are preserved.
+
+---
+
+## 4. Protocol Requirements
+
+### 4.1 RIPv2
+
+- Standard RIP UDP port: **520** (required by the protocol; not a lab management port)
+- Multicast address: **224.0.0.9**
+- Header:
+
+  ```
+  Command = 2 (Response)
+  Version = 2
+  Unused = 0
+  ```
+- Each route entry is 20 bytes:
+
+  ```
+  AFI = 2 (2 bytes)
+  Route Tag (2 bytes)
+  IPv4 Prefix (4 bytes)
+  Subnet Mask (4 bytes)
+  Next Hop (4 bytes)
+  Metric (4 bytes)
+  ```
+- Metric range: 1–16; 16 means unreachable.
+- Total message length must satisfy: `4 + 20 × n`.
+
+### 4.2 RIPng
+
+- Standard RIPng UDP port: **521** (required by the protocol; not a lab management port)
+- Multicast address: **ff02::9**
+- Header:
+
+  ```
+  Command = 2 (Response)
+  Version = 1
+  Reserved = 0
+  ```
+- Each RTEntry is 20 bytes:
+
+  ```
+  IPv6 Prefix (16 bytes)
+  Route Tag (2 bytes)
+  Prefix Length (1 byte)
+  Metric (1 byte)
+  ```
+- Metric range: 1–16; 16 means unreachable.
+- The next hop is usually a link-local address.
+
+---
+
+## 5. Route Update Rules
+
+When a RIP route is received:
+
+1. **Metric = 16**
+   - If the destination exists, mark it unreachable.
+   - Remove the kernel route.
+   - Start the garbage-collection timer.
+
+2. **Destination does not exist**
+   - Create a new route entry.
+   - Install it into the kernel routing table.
+
+3. **Destination exists and next hop is the same**
+   - Update the metric.
+   - Reset the timeout timer.
+   - Clear the GC state.
+
+4. **Destination exists but next hop is different**
+   - Replace only when the new metric is smaller.
+   - Ignore a larger metric.
+
+5. **Connected networks**
+   - Must not be installed as RIP routes.
+   - Must not be advertised back on the same interface with a reachable metric.
+
+---
+
+## 6. Timers and Loop Prevention
+
+### 6.1 Timers
+
+- **Timeout**: no update for 180 seconds → metric becomes 16.
+- **Garbage Collection**: after another 240 seconds → route is deleted.
+- A new update for the same route resets the timeout and cancels GC.
+
+中文题面第 6.1 节原文：
+
+> Timeout：180 秒无更新 → metric 置 16；
+>
+> Garbage Collection：再经过 240 秒 → 删除该路由；
+>
+> 收到同一路由的新更新时，重置 timeout，并取消 GC。
+
+### 6.2 Split Horizon / Poison Reverse
+
+A route learned on an interface must not be sent back on that same interface with a **reachable metric**.
+
+Two implementations are accepted:
+
+- Cisco-style omission: do not advertise the route back;
+- poison reverse: advertise the route back with metric=16.
+
+Both are valid.
+
+---
+
+## 7. Grading (OJ Code Part, 60 Points)
+
+| # | Item | Points | Requirement |
+| --- | --- | --- | --- |
+| 1 | Packet construction and periodic multicast transmission | **12** | Periodically build valid RIPv2 / RIPng Responses and send them to 224.0.0.9 / ff02::9 |
+| 2 | Packet receiving, validation and field parsing | **14** | Receive and validate headers; parse source address, destination prefix, mask/prefix length, next hop, and metric |
+| 3 | Core route update logic | **18** | metric=16 withdrawal, new route installation, same-next-hop refresh, replacement by a different next hop only for a smaller metric |
+| 4 | Route timer maintenance | **10** | Set metric=16 after timeout, delete after GC, and do not delete routes that keep receiving updates |
+| 5 | Loop prevention: split horizon / poison reverse | **6** | Do not send a learned route back on the same interface with a reachable metric |
+| **Total** |  | **60** |  |
+
+### 7.1 Item Details
+
+- **Packet build (12)**
+  - Both interfaces must transmit.
+  - Header, length, AFI, mask/prefix length, and metric must be valid.
+  - RIPng accounts for about 20% of this item.
+
+- **Packet parse (14)**
+  - R1/R3 must learn the opposite LAN through your RIP advertisements.
+  - Next hop and metric must be correct.
+  - RIPng accounts for about 20% of this item.
+
+- **Route update (18)**
+  - Install new destinations.
+  - Refresh routes from the same next hop.
+  - Replace routes from another next hop only when the metric is smaller; ignore larger metrics.
+  - Withdraw on metric=16.
+  - Do not treat connected networks as RIP routes.
+
+- **Timers (10)**
+  - Short test: routes can be learned and are not deleted prematurely when updates continue.
+  - Long test: withdraw after 180 seconds; delete after 240 seconds.
+  - Forged timer logs are checked by a diagnostic item.
+
+- **Split horizon (6)**
+  - Check that no reachable metric is sent back on the incoming interface.
+  - Omission or metric=16 are both accepted.
+
+---
+
+## 8. Verification and Expected Results
+
+The OJ boots the lab, runs your program, and reads the real routing tables, packet captures, and program output.
+
+Expected:
+
+### R1
+
+```
+R  `<R3-LAN-PREFIX>` via `<A1-eth0-IP>`
+```
+
+### R3
+
+```
+R  `<R1-LAN-PREFIX>` via `<A1-eth1-IP>`
+```
+
+### R2
+
+```
+R  `<R1-LAN-PREFIX>` via `<R1-R2-IP>`
+R  `<R1-WAN-PREFIX>` via `<R1-R2-IP>`
+```
+
+### RIPng
+
+```
+R1 learns `<R3-LAN-IPv6-PREFIX>`
+R3 learns `<R1-LAN-IPv6-PREFIX>`
+```
+
+### End-to-End
+
+```
+`<PC1-IP>` can ping `<PC2-IP>`
+```
+
+Packet captures should show:
+
+- RIPv2: `224.0.0.9:520`, `Command=2`, `Version=2`;
+- RIPng: `ff02::9:521`, `Command=2`, `Version=1`;
+- route entries whose prefix, mask/prefix length, and metric match the expectations above.
+
+---
+
+## 9. Code Constraints
+
+1. **Use only the Python standard-library `socket` module for network I/O.**
+   - `scapy`, `dpkt`, `pyshark`, `impacket`, and similar libraries are forbidden.
+   - Violation results in 0 points.
+
+2. Preserve the command-line options:
+
+   ```
+   -n / -i / -p / -t
+   -s (alias of -t)
+   -n6 / -p6 (RIPng)
    ```
 
-4. 通过串行控制台或共享文件夹把 Python 文件放到 A1，用实例的启动参数运行。若保留仓库文件名，将命令中的 `sid.py` 换成 `RIP.py`。待路由收敛后，按下文检查路由表、端到端连通性和抓包。
+3. Submit a single Python file; it must run directly on A1.
 
-## 程序要求
+4. Do not execute external commands such as `ping`, `traceroute`, or `tcpdump` to fabricate evidence.
 
-RIPv2 是 IPv4 的无类别距离向量内部网关协议，支持 VLSM、CIDR 和路由认证，适用于拓扑简单的小型网络。RIPng 用于小型 IPv6 或双栈网络，通过 IPv6 组播和链路本地地址通告前缀，认证由 IPsec 提供。两种协议的最大可达跳数都是 15，metric 为 16 表示不可达。
+5. `subprocess` may be used to call `ip route` / `ip -6 route` to update kernel routes, as provided by the framework.
 
-### 框架与限制
+6. Do not add static routes on routers; every non-direct prefix must be learned through RIP.
 
-课程 PDF 提到学生框架和参考实现，其中指定由学生补全并提交的文件是 `RIP.py`。框架已有命令行解析、IPv4/IPv6 地址辅助函数、内核路由操作封装、每接口发送套接字、使用 `IP_PKTINFO` / `IPV6_PKTINFO` 识别入接口的接收路径，以及主循环和退出逻辑。可以重构，须保留 CLI 与题面要求的行为。提交前完成六组 TODO，清除对应的 `NotImplementedError`。
+---
 
-| TODO | 函数 | 要实现的行为 |
-| --- | --- | --- |
-| 1 | `build_ripv2_response()` | 将路由条目编码为 RIPv2 Response |
-| 2 | `parse_ripv2()` | 校验命令、版本和长度，解析 20 字节条目，将掩码转换为前缀长度，返回 `(cmd, version, entries)`，非法报文返回 `None` |
-| 3 | `RouteTable.update()` | 根据目的前缀、下一跳和 metric 决定新增、刷新、替换或撤回，同时维护内核路由 |
-| 4 | `RouteTable.expire()` | 管理超时和垃圾回收两个阶段 |
-| 5 | `_full_table_entries()` | 为指定出接口生成通告，包含其他接口的直连网段（metric 1）和已学路由，并执行水平分割或毒性逆转 |
-| 6 | `build_ripng_response()`、`parse_ripng()`、`open_rx()` | 构造、解析 RIPng 报文。补全接收套接字初始化，按地址族绑定端口，在各接口加入相应组播组，并取得入接口信息 |
+## 10. Submission Format
 
-所有网络 I/O 只能用 Python 标准库的基础 `socket`。使用 Scapy、dpkt、PyShark、Impacket 等其他网络库，代码项计 **0 分**。允许像框架一样用 `subprocess` 调用 `ip route` 和 `ip -6 route` 更新内核路由。禁止在提交的程序中调用 `ping`、`traceroute`、`tcpdump` 等命令伪造证据。程序须能以单个 Python 文件直接在 A1 上运行。
+The OJ uses **code submission** mode.
 
-### 报文收发
+In the problem's code editor:
 
-在 A1 两个接口上周期性遍历需要通告的路由，分别向对应协议的组播地址发送合法 Response。起始框架默认更新间隔为 30 秒。接收时校验命令、版本、长度，取得报文源地址，解析目的网络、掩码或前缀长度、下一跳和 metric。
+1. Paste your complete Python code.
+2. Do not upload a `.zip`.
+3. Do not upload a PDF report to the OJ.
+4. Submit and wait for the OJ queue and grading.
+5. Check the score and status after grading completes.
 
-| 字段 | RIPv2 | RIPng |
-| --- | --- | --- |
-| 组播目的地址和标准 UDP 端口 | `224.0.0.9`，端口 `520` | `ff02::9`，端口 `521` |
-| Response 首部（4 字节） | Command = 2，Version = 2，Unused = 0 | Command = 2，Version = 1，Reserved = 0 |
-| 单个路由条目，按线上顺序 | AFI = 2（2 字节）、Route Tag（2）、IPv4 Prefix（4）、Subnet Mask（4）、Next Hop（4）、Metric（4） | IPv6 Prefix（16 字节）、Route Tag（2）、Prefix Length（1）、Metric（1） |
-| 报文长度 | 每条 20 字节，报文总长 `4 + 20 × n` | 每条 20 字节，报文总长 `4 + 20 × n` |
-| 路由度量 | metric 为 1–16 | metric 为 1–16，下一跳通常为链路本地地址 |
+The OJ grades only the 60-point code part.
+The 10-point course report, if required, is submitted separately according to course instructions and is not part of the OJ code area.
 
-### 路由更新、老化与防环
+---
 
-| 收到的通告 | 路由表与内核应执行的操作 |
-| --- | --- |
-| 本机直连网络 | 保留为直连路由，禁止将其安装为学到的 RIP 路由，或以可达 metric 向所属接口回告 |
-| 已有目的前缀收到 metric 16 | 标记不可达，撤除对应内核路由，启动垃圾回收（GC） |
-| 新的可达目的前缀 | 创建路由条目，将可用路由安装进内核 |
-| 已有目的前缀，下一跳相同，收到可达更新 | 更新 metric，刷新超时计时器，取消 GC |
-| 已有目的前缀，下一跳不同 | 仅当新 metric 严格更小时替换并更新内核路由，相等或更大时保留原路由 |
+## 11. Pre-Submission Checklist
 
-自最后一次有效更新起，**180 秒**未获更新，路由变为 metric 16，撤除内核路由。随后再经过 **240 秒** GC 才从程序的路由表删除。因此在一直没有更新的情况下，两个阶段合计约 **420 秒**。持续收到有效更新的路由应保留。
+- [ ] The program starts and stays running on A1.
+- [ ] The `-n/-i/-p/-t/-s/-n6/-p6` options still work.
+- [ ] RIPv2 is sent to 224.0.0.9:520.
+- [ ] RIPng is sent to ff02::9:521.
+- [ ] R1 learns `<R3-LAN-PREFIX>`.
+- [ ] R3 learns `<R1-LAN-PREFIX>`.
+- [ ] R2 learns `<R1-LAN-PREFIX>` and `<R1-WAN-PREFIX>`.
+- [ ] R1 learns `<R3-LAN-IPv6-PREFIX>`.
+- [ ] R3 learns `<R1-LAN-IPv6-PREFIX>`.
+- [ ] PC1 can ping PC2.
+- [ ] metric=16 withdraws the route.
+- [ ] The 180s / 240s timer behavior is correct.
+- [ ] A learned route is not sent back on the same interface with a reachable metric.
+- [ ] No forbidden library such as `scapy` is used.
+- [ ] No TODO/NotImplementedError remains.
 
-按出接口生成通告时，从该接口学到的路由不可再以可达 metric 发回该接口。两种处理均可得分。Cisco 风格的水平分割直接省略该条目（框架默认 `--omit-split-horizon`），毒性逆转则以 metric 16 发回（`--poison-reverse`）。
+---
 
-## OJ 评分与验证
+## 12. FAQ
 
-OJ 启动实验台、运行程序，检查设备的真实路由表、接口抓包和程序输出。代码项共 60 分。
+### Q1: How long does the OJ take?
 
-| 评分项 | 分值 | 评测检查 |
-| --- | ---: | --- |
-| 报文构造与周期组播 | 12 | 两个接口都发送。检查目的组播地址、首部、长度、AFI、掩码或前缀长度、metric。RIPng 约占本项 20% |
-| 接收、校验、解析 | 14 | 检查字段解析和通告结果。R1、R3 要经 A1 学到对端 LAN，下一跳和 metric 正确。RIPng 约占本项 20% |
-| 路由更新 | 18 | 新增并安装、原下一跳刷新、更小 metric 替换、较大 metric 忽略、metric 16 撤回，以及直连网段保护 |
-| 定时器 | 10 | 短测检查能否学到路由并在持续更新期间保留路由。长测检查 180 秒失效及随后 240 秒回收。另有诊断项核对计时日志是否真实 |
-| 环路预防 | 6 | 抓包检查从入接口学到的路由，回告时应省略或使用 metric 16 |
+Booting the lab, running the program, capturing packets, and checking timers take time. Wait for the queue after submitting. Do not submit the same code repeatedly.
 
-**路由收敛后的预期结果**如下。IPv4 路由在 Cisco 路由表中应标记为 `R`。实例只公布了部分主机地址，R2 的下一跳可在项目标签中查到。
+### Q2: Should I submit `sid.zip` and `sid.pdf`?
 
-| 检查位置 | 通用要求 | 实例 #1707 应观察到的结果 |
-| --- | --- | --- |
-| R1 的 IPv4 路由表 | 经 A1 `eth0` 学到 R3 的 LAN | `192.168.3.0/24` via `10.0.0.254` |
-| R3 的 IPv4 路由表 | 经 A1 `eth1` 学到 R1 的 LAN | `192.168.1.0/24` via `11.0.0.254` |
-| R2 的 IPv4 路由表 | 经 R1 学到 R1 的 LAN 和 R1–A1 的 WAN | `192.168.1.0/24`、`10.0.0.0/8`，均经 `<R1-R2-IP>` |
-| R1 的 IPv6 路由表 | 通过 RIPng 学到 R3 的 IPv6 LAN | `2024::/64` |
-| R3 的 IPv6 路由表 | 通过 RIPng 学到 R1 的 IPv6 LAN | `2029::/64` |
-| 两端 VPCS | PC1 可以 ping 通 PC2 的 IPv4 地址 | 从 `<PC1-IP>` 到 `<PC2-IP>` 的端到端 ping 成功 |
+The OJ code problem accepts code only.
+If the course requires a report, submit `sid.pdf` / `sid.zip` separately outside the OJ according to course instructions; do not mix them into the OJ code area.
 
-本地验证时，记录运行前后的路由表，查看相邻路由器是否接收并安装了 A1 通告的前缀。分别在 A1 两个接口抓取**由 A1 发出**的 RIPv2、RIPng 报文，用 Wireshark 核对目的组播地址、端口、Command、Version、前缀、掩码或前缀长度及 metric。结合 PC1 到 PC2 的 ping 结果检查实际转发。
+### Q3: Does R2 need configuration?
 
-## Part 1 课堂实践（40 分）
+No. R2 is already configured in the lab. It is attached beside R1, learns routes only through RIP, and serves as the third RIP-capable router.
 
-Lab 11、12、13 各完成对应实验课件中的两项实践，每项 5 分，共 30 分。H3C 设备实践共 10 分。
+### Q4: Does A1 need address and forwarding configuration?
 
-| 项目 | 验收内容 | 截止时间 |
-| --- | --- | --- |
-| Lab 11（10 分） | 课件中的两项实践 | 第 13 周周五 17:00 |
-| Lab 12（10 分） | 课件中的两项实践 | 第 14 周周五 17:00 |
-| Lab 13（10 分） | 课件中的两项实践 | 第 15 周周五 17:00 |
-| H3C（10 分） | 通过 console 登录，显示所有接口摘要并区分二层、三层接口（2 分）。配置 Telnet 远程登录，实现从本地直连 PC 查看并配置设备（4 分），再从非直连 PC 查看并配置设备（4 分） | 第 16 周周五 17:00 |
+The OJ lab preconfigures A1's IPv4/IPv6 addresses and forwarding.
+If you reproduce the lab locally in GNS3, configure A1's two NICs and enable forwarding yourself:
 
-Part 1 由教师或 SA 在实验课上验收，无需额外提交材料。课堂上未完成的项目须在相应截止时间前预约单独验收，逾期验收不计分。**第 12 周周五 17:00 前**通过 Lab 11 两项实践的验收，可直接获得 Part 2 报告的 10 分。
-
-## 实验报告（10 分，适用于未获免交者）
-
-根据 GNS3 验证结果撰写报告，用截图配合文字说明以下五项内容。
-
-1. **拓扑图**标注所有设备、接口名和各接口 IP 地址。
-2. **路由器配置**附上 RIPv2、RIPng 配置截图和简要说明。
-3. **路由表记录**展示关键节点运行前后的路由表，并解释条目的变化。
-4. **Wireshark 抓包**展示由 Alpine 发出的两种协议报文，分析前缀、IPv4 掩码或 IPv6 前缀长度、metric 等路由字段。
-5. **结果讨论**结合 ping、路由表和抓包说明程序行为是否符合预期，若有异常则分析原因。
-
-## 提交
-
-**OJ Release 20 的代码入口。** 在题目的代码编辑器中粘贴完整的单文件 Python 程序并提交。该入口只接收代码，只评 60 分。实验台启动、抓包和长定时器测试均需时间。提交后等待队列完成，查看分数和状态，避免重复提交相同代码。
-
-**课程 PDF 的 Blackboard 说明。** PDF 要求以学号替换 `sid`，按下列结构打包并提交到 Blackboard，供脚本按文件名读取。OJ 的 FAQ 将课程报告及相应压缩包交由课程在 OJ 之外单独处理。本次已获报告免交资格，OJ 代码区直接提交 Python 源码即可。
-
-```text
-sid.zip
-├── sid.py
-└── sid.pdf
 ```
+sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv6.conf.all.forwarding=1
+```
+
+## Lab attachments (one instance per student)
+
+实验台已由教师建好（PC1 — R1 — A1 — R3 — PC2，R2 挂在 R1 旁）。 请在节点 A1 上实现一个 RIPv2 + RIPng 模拟器： 两个接口分别与 R1、R3 交换 RIP 响应，使 R1 学到 192.168.3.0/24、 R3 学到 192.168.1.0/24，R2 经 R1 学到 192.168.1.0/24 与 10.0.0.0/8； 同时实现 RIPng（IPv6 组播 ff02::9、UDP/521），使 R1 学到 2024::/64、 R3 学到 2029::/64。 程序会被以 `-n 10.0.0.254 11.0.0.254 -i eth0 eth1 -p 8 8 -n6 2026::254 2027::254 -p6 64 64 -t 0` 启动（常驻运行），平台会持续抓取两个接口上的报文，并等待约 500 秒后读取你的输出。
+
+Instance #1707 · seed: `5eb7f7aa37db9d6b`
+
+Enter GNS3 lab · Open GNS3 separately
+
+打开「GNS3 实验台」查看教师给定的拓扑；你的程序会运行在节点 A1 上。在编辑区写好程序后提交判分。
+
+Created Lab #291
+
+## Submit code (Python)
+
+Server code · Submit
+
+## Submission history
+
+Click a row to restore that submission into the editor and view its per-item score. Answer details (expected / actual) are never shown to students.
+
+- #5904 · 2026/12/9 04:31:26 · Failed（中文快照）
+- #5902 · 2026/12/9 02:03:41 · Failed
+- #5901 · 2026/12/9 01:59:31 · Failed（英文快照中选中，以下为该提交的明细）
+
+## Judge result
+
+Status: **Wrong Answer** · Score: 56.00/60.00
+
+| # | Check | Score | Result |
+| --- | --- | --- | --- |
+| 1 | `官方用例 L02` 两个接口都在发送 RIPv2 响应报文 | 4.80/4.80 | PASS |
+| 2 | `官方用例 L03` RIPv2 报文头字段是否合法 | 1.80/1.80 | PASS |
+| 3 | `官方用例 L04` 路由条目的掩码、度量和下一跳填写正确 | 1.80/1.80 | PASS |
+| 4 | `官方用例 L05` 按约 30 秒的周期发送路由更新 | 1.20/1.20 | PASS |
+| 5 | `官方用例 N01` 两个接口都在发送 RIPng 响应报文 | 1.20/1.20 | PASS |
+| 6 | `官方用例 N02` RIPng 路由条目字段合法且准确 | 1.20/1.20 | PASS |
+| 7 | `官方用例 L06` 路由器通过 RIP 学到了对端网段 | 7.00/7.00 | PASS |
+| 8 | `官方用例 L07` 内核路由表与协议路由保持同步 | 4.20/4.20 | PASS |
+| 9 | `官方用例 N03` 路由器通过 RIPng 学到了对端网段 | 2.80/2.80 | PASS |
+| 10 | `官方用例 I01` 收到新路由后装入内核路由表 | 6.30/6.30 | PASS |
+| 11 | `官方用例 I03` 更优路由出现时切换到新的下一跳 | 2.25/2.25 | PASS |
+| 12 | `官方用例 I04` 更差路由出现时不覆盖已有路由 | 2.25/2.25 | PASS |
+| 13 | `官方用例 I05` 路由撤回后从内核路由表删除 | 3.60/3.60 | PASS |
+| 14 | `官方用例 I06` 忽略把本机直连网段当作 RIP 路由的通告 | 0.72/0.72 | PASS |
+| 15 | `官方用例 I07` 遇到非连续掩码时不崩溃 | 0.72/0.72 | PASS |
+| 16 | `官方用例 I08` 解析超长报文时不崩溃 | 0.72/0.72 | PASS |
+| 17 | `官方用例 L14` 遇到畸形 RIP 报文时不崩溃 | 0.72/0.72 | PASS |
+| 18 | `官方用例 L12` 不把本机直连网段写入 RIP 路由表 | 0.72/0.72 | PASS |
+| 19 | `官方用例 L13` 不向路由的来源接口回送可达路由 | 6.00/6.00 | PASS |
+| 24 | `计时器行为判据` 路由更新、超时与失效计时器行为正确 | 6.00/10.00 | FAIL |

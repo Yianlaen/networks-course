@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """CS305 A2 - RIPv2 / RIPng simulator.
 
+Requirements: implement RIPv2 and RIPng using only the Python standard
+library (`socket`; do not use scapy or other network libraries).
+
 Usage (generic documentation addresses; grading uses its own addresses):
 
     python3 RIP.py -n <IP0> <IP1> -i <IF0> <IF1> -p <LEN0> <LEN1> \
@@ -39,10 +42,6 @@ DEFAULT_ROUTE_FLUSH = 240
 
 AFI_IP = 2
 AFI_IP6 = 0x0666          # RFC 2080: AFI_IP6 = 0x0666
-RIP_HEADER = struct.Struct("!BBH")
-RIPV2_RTE = struct.Struct("!HHIIII")
-RIPNG_RTE = struct.Struct("!16sHBB")
-RTPROT_RIP = "189"        # Linux route protocol identifier
 
 STOP = threading.Event()
 PRINT_LOCK = threading.Lock()
@@ -119,13 +118,15 @@ def kernel_route_add(afi: int, dst: str, prefix: int, nexthop: str, dev: str) ->
         cmd = ["ip", "route", "replace", "%s/%d" % (dst, prefix), "via", nexthop, "dev", dev]
     else:
         cmd = ["ip", "-6", "route", "replace", "%s/%d" % (dst, prefix), "via", nexthop, "dev", dev]
-    return _run_ip(cmd + ["proto", RTPROT_RIP])
+    return _run_ip(cmd)
 
 
 def kernel_route_del(afi: int, dst: str, prefix: int) -> bool:
-    cmd = ["ip"] if afi == AFI_IP else ["ip", "-6"]
-    return _run_ip(cmd + ["route", "flush", "exact", "%s/%d" % (dst, prefix),
-                          "proto", RTPROT_RIP])
+    if afi == AFI_IP:
+        cmd = ["ip", "route", "del", "%s/%d" % (dst, prefix)]
+    else:
+        cmd = ["ip", "-6", "route", "del", "%s/%d" % (dst, prefix)]
+    return _run_ip(cmd)
 
 
 # --------------------------------------------------------------------------- #
@@ -133,7 +134,7 @@ def kernel_route_del(afi: int, dst: str, prefix: int) -> bool:
 # --------------------------------------------------------------------------- #
 class Route(object):
     __slots__ = ("afi", "dst", "prefix", "nexthop", "metric", "iface",
-                 "last_update", "gc_deadline", "delete_pending")
+                 "last_update", "gc_deadline")
 
     def __init__(self, afi, dst, prefix, nexthop, metric, iface):
         self.afi = afi
@@ -142,16 +143,15 @@ class Route(object):
         self.nexthop = nexthop
         self.metric = metric
         self.iface = iface
-        self.last_update = time.monotonic()
+        self.last_update = time.time()
         self.gc_deadline = None
-        self.delete_pending = False
 
     @property
     def key(self):
         return (self.afi, self.dst, self.prefix)
 
     def __str__(self):
-        state = " (in garbage collection)" if self.gc_deadline is not None else ""
+        state = " (gc until %.0f)" % self.gc_deadline if self.gc_deadline else ""
         return "%-40s via %-16s dev %-6s metric %2d%s" % (
             "%s/%d" % (self.dst, self.prefix), self.nexthop, self.iface, self.metric, state)
 
@@ -173,55 +173,54 @@ class RouteTable(object):
         return (afi, dst, prefix) in self.direct
 
     # ---- update ----
-    def _withdraw(self, route, now):
-        route.metric = RIP_INF
-        route.gc_deadline = now + self.flush
-        route.delete_pending = not kernel_route_del(route.afi, route.dst, route.prefix)
-        if route.delete_pending:
-            log("[route] kernel withdrawal failed for %s/%d, will retry" % (route.dst, route.prefix))
-
     def update(self, afi, dst, prefix, nexthop, metric, iface) -> str:
-        """Apply a received distance, charging one hop for the incoming link."""
+        """Apply a received advertisement and synchronize the forwarding route."""
         key = (afi, dst, prefix)
         distance = min(metric + 1, RIP_INF)
         with self.lock:
             if self.is_direct(*key):
                 return "direct"
+            now = time.time()
             route = self.routes.get(key)
             same_hop = route is not None and (route.nexthop, route.iface) == (nexthop, iface)
             if distance == RIP_INF:
-                if same_hop and route.gc_deadline is None:
-                    self._withdraw(route, time.monotonic())
-                    return "poisoned"
-                return "ignored"
-            if route is not None and not same_hop and distance >= route.metric:
-                return "ignored"
-            if same_hop and route.gc_deadline is None:
-                route.metric = distance
-                route.last_update = time.monotonic()
-                return "refreshed"
+                if route is None or route.gc_deadline is not None:
+                    return "ignored"
+                if metric != RIP_INF and not same_hop:
+                    return "ignored"
+                route.metric = RIP_INF
+                route.gc_deadline = min(now, route.last_update + self.timeout) + self.flush
+                if not kernel_route_del(*key):
+                    log("[route] kernel withdrawal failed for %s/%d" % (dst, prefix))
+                return "poisoned"
+            if route is not None and route.gc_deadline is None:
+                if same_hop:
+                    route.metric = distance
+                    route.last_update = now
+                    return "refreshed"
+                if distance >= route.metric and now < route.last_update + self.timeout:
+                    return "ignored"
             if not kernel_route_add(afi, dst, prefix, nexthop, iface):
-                log("[route] kernel install failed for %s/%d via %s dev %s" %
-                    (dst, prefix, nexthop, iface))
                 return "install failed"
             self.routes[key] = Route(afi, dst, prefix, nexthop, distance, iface)
             return "new" if route is None else "replaced"
 
     # ---- aging ----
     def expire(self):
+        """Withdraw timed-out routes, then remove them when garbage collection ends."""
         with self.lock:
-            now = time.monotonic()
+            now = time.time()
             for key, route in list(self.routes.items()):
-                if route.gc_deadline is None:
-                    if now - route.last_update >= self.timeout:
-                        self._withdraw(route, now)
-                        log("[aging] timeout %s/%d, metric=16" % (route.dst, route.prefix))
-                    continue
-                if route.delete_pending:
-                    route.delete_pending = not kernel_route_del(*key)
-                if now >= route.gc_deadline and not route.delete_pending:
+                timeout_at = route.last_update + self.timeout
+                if route.gc_deadline is None and now >= timeout_at:
+                    route.metric = RIP_INF
+                    route.gc_deadline = timeout_at + self.flush
+                    if not kernel_route_del(*key):
+                        log("[route] kernel withdrawal failed for %s/%d" % (route.dst, route.prefix))
+                    log("[aging] timeout %s/%d, metric=16, GC started" % (route.dst, route.prefix))
+                if route.gc_deadline is not None and now >= route.gc_deadline:
                     del self.routes[key]
-                    log("[aging] garbage collected %s/%d" % (route.dst, route.prefix))
+                    log("[aging] GC expired, deleted %s/%d" % (route.dst, route.prefix))
 
     # ---- lookup/snapshot ----
     def snapshot(self):
@@ -236,70 +235,61 @@ class RouteTable(object):
 # --------------------------------------------------------------------------- #
 # Message construction / parsing
 # --------------------------------------------------------------------------- #
-def _parse_header(data, expected_version):
-    if len(data) < RIP_HEADER.size or (len(data) - RIP_HEADER.size) % 20:
-        return None
-    cmd, version, reserved = RIP_HEADER.unpack_from(data)
-    if cmd not in (1, 2) or version != expected_version or reserved != 0:
-        return None
-    return cmd
-
-
 def build_ripv2_response(entries):
-    packet = bytearray(RIP_HEADER.pack(2, RIP_VERSION, 0))
+    packet = bytearray(struct.pack("!BBH", 2, RIP_VERSION, 0))
     for dst, prefix, nexthop, metric in entries:
-        packet.extend(RIPV2_RTE.pack(AFI_IP, 0, v4_to_int(dst), v4_mask(prefix),
-                                    v4_to_int(nexthop), metric))
+        packet.extend(struct.pack("!HHIIII", AFI_IP, 0, v4_to_int(dst), v4_mask(prefix),
+                                  v4_to_int(nexthop), metric))
     return bytes(packet)
 
 
 def parse_ripv2(data):
-    cmd = _parse_header(data, RIP_VERSION)
-    if cmd is None or len(data) > RIP_HEADER.size + 25 * RIPV2_RTE.size:
+    if not 24 <= len(data) <= 504 or (len(data) - 4) % 20:
+        return None
+    cmd, version, reserved = struct.unpack_from("!BBH", data)
+    if cmd not in (1, 2) or version != RIP_VERSION or reserved != 0:
         return None
     entries = []
-    for afi, tag, addr, mask, hop, metric in RIPV2_RTE.iter_unpack(data[RIP_HEADER.size:]):
+    for afi, tag, addr, mask, hop, metric in struct.iter_unpack("!HHIIII", data[4:]):
         if cmd == 1 and afi == 0:
             if len(data) == 24 and (tag, addr, mask, hop, metric) == (0, 0, 0, 0, RIP_INF):
-                return cmd, RIP_VERSION, []  # Request for the entire table
+                return cmd, version, []
             return None
         if afi != AFI_IP or not 1 <= metric <= RIP_INF:
             continue
         prefix = v4_mask_to_prefix(int_to_v4(mask))
         if mask == v4_mask(prefix):
             entries.append((int_to_v4(addr & mask), prefix, int_to_v4(hop), metric))
-    if not entries and len(data) > RIP_HEADER.size:
-        return None
-    return cmd, RIP_VERSION, entries
+    return (cmd, version, entries) if entries else None
 
 
 def build_ripng_response(entries):
-    packet = bytearray(RIP_HEADER.pack(2, RIPNG_VERSION, 0))
+    packet = bytearray(struct.pack("!BBH", 2, RIPNG_VERSION, 0))
     current_hop = "::"
     for dst, prefix, nexthop, metric in entries:
         if nexthop != current_hop:
-            packet.extend(RIPNG_RTE.pack(v6_pack(nexthop), 0, 0, 0xff))
+            packet.extend(struct.pack("!16sHBB", v6_pack(nexthop), 0, 0, 255))
             current_hop = nexthop
-        packet.extend(RIPNG_RTE.pack(v6_pack(dst), 0, prefix, metric))
+        packet.extend(struct.pack("!16sHBB", v6_pack(dst), 0, prefix, metric))
     return bytes(packet)
 
 
 def parse_ripng(data):
-    cmd = _parse_header(data, RIPNG_VERSION)
-    if cmd is None:
+    if len(data) < 24 or (len(data) - 4) % 20:
+        return None
+    cmd, version, reserved = struct.unpack_from("!BBH", data)
+    if cmd not in (1, 2) or version != RIPNG_VERSION or reserved != 0:
         return None
     entries = []
     nexthop = "::"
-    for addr, _tag, prefix, metric in RIPNG_RTE.iter_unpack(data[RIP_HEADER.size:]):
+    for addr, tag, prefix, metric in struct.iter_unpack("!16sHBB", data[4:]):
         link_local = addr[0] == 0xfe and addr[1] & 0xc0 == 0x80
-        if metric == 0xff:  # RFC 2080 next-hop RTE applies to subsequent prefixes.
+        if metric == 255:
             nexthop = v6_unpack(addr) if link_local else "::"
         elif prefix <= 128 and 1 <= metric <= RIP_INF and not link_local and addr[0] != 0xff:
             dst, prefix = v6_network(v6_unpack(addr), prefix)
             entries.append((dst, prefix, nexthop, metric))
-    if not entries and len(data) > RIP_HEADER.size:
-        return None
-    return cmd, RIPNG_VERSION, entries
+    return (cmd, version, entries) if entries else None
 
 
 # --------------------------------------------------------------------------- #
@@ -322,7 +312,10 @@ class Endpoint(object):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("", RIP_PORT))
+            try:                       # RFC 2453: source port 520
+                s.bind(("", RIP_PORT))
+            except OSError:
+                pass
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(self.addr))
             # Disable multicast loopback; otherwise the host receives its own Response.
             try:
@@ -333,30 +326,29 @@ class Endpoint(object):
             s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
             # RFC 2080: RIPng Hop Limit must be 255 (IOS drops other values).
             s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
-            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, 255)
-            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("::", RIPNG_PORT))
+            try:                       # RFC 2080: source port 521
+                s.bind(("::", RIPNG_PORT))
+            except OSError:
+                pass
             s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, self.ifindex)
             try:
                 s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 0)
             except OSError:
                 pass
-        # Multicast output already selects its interface above. Binding TX sockets
-        # to the device would also direct incoming unicast requests away from RX.
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.iface.encode())
+        except OSError:
+            pass
         s.settimeout(2.0)
         return s
 
-    def send(self, entries, destination=None):
+    def send(self, entries):
+        payload = build_ripv2_response(entries) if self.afi == AFI_IP else build_ripng_response(entries)
         if self.afi == AFI_IP:
-            build = build_ripv2_response
-            target = destination or (RIP_MCAST, RIP_PORT)
+            self.tx.sendto(payload, (RIP_MCAST, RIP_PORT))
         else:
-            build = build_ripng_response
-            target = destination or (RIPNG_MCAST, RIPNG_PORT, 0, self.ifindex)
-        # The RIPv2 limit also fits RIPng's minimum link MTU, even with next-hop RTEs.
-        for start in range(0, len(entries), 25):
-            self.tx.sendto(build(entries[start:start + 25]), target)
+            self.tx.sendto(payload, (RIPNG_MCAST, RIPNG_PORT, 0, self.ifindex))
 
     def close(self):
         try:
@@ -371,15 +363,15 @@ def _cmsg_ifindex(ancdata, afi):
         try:
             if afi == AFI_IP and level == socket.IPPROTO_IP and ctype == getattr(socket, "IP_PKTINFO", 8):
                 return struct.unpack_from("I", cdata, 0)[0]
-            if afi == AFI_IP6 and level == socket.IPPROTO_IPV6 and ctype == getattr(socket, "IPV6_PKTINFO", 50):
-                return struct.unpack_from("I", cdata, 16)[0]
+            if afi == AFI_IP6 or afi != AFI_IP:
+                if level == socket.IPPROTO_IPV6 and ctype == getattr(socket, "IPV6_PKTINFO", 50):
+                    return struct.unpack_from("I", cdata, 16)[0]
         except struct.error:
             continue
     return None
 
 
 def open_rx(afi, endpoints, table, state):
-    """Join the RIP group on each interface and request the receiving ifindex."""
     family = socket.AF_INET if afi == AFI_IP else socket.AF_INET6
     sock = socket.socket(family, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     try:
@@ -388,15 +380,18 @@ def open_rx(afi, endpoints, table, state):
             sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_PKTINFO", 8), 1)
             sock.bind(("", RIP_PORT))
             for ep in endpoints:
-                membership = socket.inet_aton(RIP_MCAST) + socket.inet_aton(ep.addr)
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+                group = socket.inet_aton(RIP_MCAST) + socket.inet_aton(ep.addr)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group)
+                # Restrict TX's receive peer so neighbor unicasts go to the shared RX socket.
+                ep.tx.connect((RIP_MCAST, RIP_PORT))
         else:
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO, 1)
             sock.bind(("::", RIPNG_PORT))
             for ep in endpoints:
-                membership = v6_pack(RIPNG_MCAST) + struct.pack("=I", ep.ifindex)
-                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, membership)
+                group = v6_pack(RIPNG_MCAST) + struct.pack("=I", ep.ifindex)
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group)
+                ep.tx.connect((RIPNG_MCAST, RIPNG_PORT, 0, ep.ifindex))
         sock.settimeout(1.0)
     except OSError:
         sock.close()
@@ -406,6 +401,7 @@ def open_rx(afi, endpoints, table, state):
 
 
 def rx_loop(afi, sock, by_index, table, state):
+    port = RIP_PORT if afi == AFI_IP else RIPNG_PORT
     while not STOP.is_set():
         try:
             data, anc, _flags, src = sock.recvmsg(4096, 256)
@@ -428,9 +424,13 @@ def rx_loop(afi, sock, by_index, table, state):
             continue
         cmd, _version, entries = parsed
         if cmd == 1:                                   # RIP Request -> unicast the full table
-            reply = _full_table_entries(state, afi, ep.iface, poison=state.poison_reverse)
+            reply = _full_table_entries(state, afi, ep.iface, poison=False)
             try:
-                ep.send(reply, src)
+                payload = build_ripv2_response(reply) if afi == AFI_IP else build_ripng_response(reply)
+                if afi == AFI_IP:
+                    ep.tx.sendto(payload, (src[0], port))
+                else:
+                    ep.tx.sendto(payload, (src[0], port, 0, ep.ifindex))
                 log("[rx] Request received; returned %d routes to %s" % (len(reply), src[0]))
             except OSError as exc:
                 log("[rx] Request reply failed: %s" % exc)
@@ -439,29 +439,21 @@ def rx_loop(afi, sock, by_index, table, state):
             continue
         log("[rx] Response from %-16s via %-5s: %d entries" % (src[0], ep.iface, len(entries)))
         for dst, prefix, nexthop, metric in entries:
-            nh = nexthop
-            if nexthop in ("0.0.0.0", "::") or (
-                    afi == AFI_IP and v4_network(nexthop, ep.prefix) != ep.net):
-                nh = src[0]
+            nh = src[0] if nexthop in ("0.0.0.0", "::") else nexthop
             action = table.update(afi, dst, prefix, nh, metric, ep.iface)
             if action.startswith(("new", "replace", "poisoned")):
                 log("      %-32s metric=%-2d → %s" % ("%s/%d" % (dst, prefix), metric, action))
 
 
 def _full_table_entries(state, afi, iface, poison=False):
-    # An unspecified next hop directs the neighbor to forward through the sender.
     nexthop = "0.0.0.0" if afi == AFI_IP else "::"
     entries = [(ep.net[0], ep.net[1], nexthop, 1) for ep in state.endpoints
                if ep.afi == afi and ep.iface != iface]
     with state.table.lock:
         for route in state.table.routes.values():
-            if route.afi != afi:
+            if route.afi != afi or (route.iface == iface and not poison):
                 continue
-            metric = route.metric
-            if route.iface == iface:
-                if not poison:
-                    continue
-                metric = RIP_INF
+            metric = RIP_INF if route.iface == iface else route.metric
             entries.append((route.dst, route.prefix, nexthop, metric))
     return entries
 
@@ -470,8 +462,9 @@ def _full_table_entries(state, afi, iface, poison=False):
 # Main flow
 # --------------------------------------------------------------------------- #
 class State(object):
+    local_addrs = set()
+
     def __init__(self, update_interval, timeout, flush):
-        self.local_addrs = set()
         self.update_interval = update_interval
         self.table = RouteTable(timeout, flush)
         self.endpoints = []
@@ -548,7 +541,7 @@ def ifindex_of(iface):
 
 def main(argv=None):
     global STATE
-    ap = argparse.ArgumentParser(description="RIPv2 / RIPng simulator")
+    ap = argparse.ArgumentParser(description="RIPv2 / RIPng simulator (student framework)")
     ap.add_argument("-n", nargs=2, metavar=("IP0", "IP1"), help="IPv4 addresses of the two interfaces")
     ap.add_argument("-i", nargs=2, metavar=("IF0", "IF1"), help="interface names, e.g. eth0 eth1")
     ap.add_argument("-p", nargs=2, type=int, default=[24, 24], metavar=("LEN0", "LEN1"),
