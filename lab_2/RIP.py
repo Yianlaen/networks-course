@@ -17,6 +17,7 @@ Usage (generic documentation addresses; grading uses its own addresses):
 """
 
 import argparse
+import random
 import socket
 import struct
 import subprocess
@@ -175,18 +176,28 @@ class RouteTable(object):
     # ---- update ----
     def update(self, afi, dst, prefix, nexthop, metric, iface) -> str:
         """Apply a received advertisement and synchronize the forwarding route."""
-        key = (afi, dst, prefix)
         distance = min(metric + 1, RIP_INF)
         with self.lock:
+            if afi == AFI_IP and prefix == 0 and dst != "0.0.0.0":
+                # A nonzero address with no mask uses the network/subnet/host rules.
+                addr = v4_to_int(dst)
+                natural = 8 if addr < 0x80000000 else 16 if addr < 0xc0000000 else 24
+                major = v4_network(dst, natural)[0]
+                if dst == major:
+                    prefix = natural
+                else:
+                    masks = {p for family, net, p in self.direct if family == AFI_IP
+                             and p > natural and v4_network(net, natural)[0] == major}
+                    subnet = masks.pop() if len(masks) == 1 else 32
+                    prefix = subnet if dst == v4_network(dst, subnet)[0] else 32
+            key = (afi, dst, prefix)
             if self.is_direct(*key):
                 return "direct"
             now = time.time()
             route = self.routes.get(key)
             same_hop = route is not None and (route.nexthop, route.iface) == (nexthop, iface)
             if distance == RIP_INF:
-                if route is None or route.gc_deadline is not None:
-                    return "ignored"
-                if metric != RIP_INF and not same_hop:
+                if not same_hop or route.gc_deadline is not None:
                     return "ignored"
                 route.metric = RIP_INF
                 route.gc_deadline = min(now, route.last_update + self.timeout) + self.flush
@@ -208,6 +219,7 @@ class RouteTable(object):
     # ---- aging ----
     def expire(self):
         """Withdraw timed-out routes, then remove them when garbage collection ends."""
+        expired = []
         with self.lock:
             now = time.time()
             for key, route in list(self.routes.items()):
@@ -217,10 +229,12 @@ class RouteTable(object):
                     route.gc_deadline = timeout_at + self.flush
                     if not kernel_route_del(*key):
                         log("[route] kernel withdrawal failed for %s/%d" % (route.dst, route.prefix))
+                    expired.append(route)
                     log("[aging] timeout %s/%d, metric=16, GC started" % (route.dst, route.prefix))
                 if route.gc_deadline is not None and now >= route.gc_deadline:
                     del self.routes[key]
                     log("[aging] GC expired, deleted %s/%d" % (route.dst, route.prefix))
+        return expired
 
     # ---- lookup/snapshot ----
     def snapshot(self):
@@ -246,31 +260,46 @@ def build_ripv2_response(entries):
 def parse_ripv2(data):
     if not 24 <= len(data) <= 504 or (len(data) - 4) % 20:
         return None
-    cmd, version, reserved = struct.unpack_from("!BBH", data)
-    if cmd not in (1, 2) or version != RIP_VERSION or reserved != 0:
+    cmd, version = struct.unpack_from("!BB", data)
+    if cmd not in (1, 2) or version != RIP_VERSION:
         return None
+    if struct.unpack_from("!H", data, 4)[0] == 0xffff:
+        return None  # No authentication is configured (RFC 2453 section 5.2).
     entries = []
     for afi, tag, addr, mask, hop, metric in struct.iter_unpack("!HHIIII", data[4:]):
         if cmd == 1 and afi == 0:
-            if len(data) == 24 and (tag, addr, mask, hop, metric) == (0, 0, 0, 0, RIP_INF):
+            if len(data) == 24 and metric == RIP_INF:
                 return cmd, version, []
             return None
-        if afi != AFI_IP or not 1 <= metric <= RIP_INF:
+        if afi != AFI_IP or (cmd == 2 and not 1 <= metric <= RIP_INF):
+            continue
+        first_octet = addr >> 24
+        if (first_octet in (0, 127) or first_octet >= 224) and (addr, mask) != (0, 0):
             continue
         prefix = v4_mask_to_prefix(int_to_v4(mask))
         if mask == v4_mask(prefix):
-            entries.append((int_to_v4(addr & mask), prefix, int_to_v4(hop), metric))
+            if hop >> 24 in (0, 127) or hop >> 24 >= 224:
+                hop = 0  # An unusable advisory next hop means use the sender.
+            dst = int_to_v4(addr & mask if mask else addr)
+            entries.append((dst, prefix, int_to_v4(hop), metric))
     return (cmd, version, entries) if entries else None
 
 
 def build_ripng_response(entries):
     packet = bytearray(struct.pack("!BBH", 2, RIPNG_VERSION, 0))
-    current_hop = "::"
+    originator = bytes(16)
+    current_hop = originator
     for dst, prefix, nexthop, metric in entries:
-        if nexthop != current_hop:
-            packet.extend(struct.pack("!16sHBB", v6_pack(nexthop), 0, 0, 255))
-            current_hop = nexthop
-        packet.extend(struct.pack("!16sHBB", v6_pack(dst), 0, prefix, metric))
+        addr = v6_pack(dst)
+        if (prefix >= 10 and addr[0] == 0xfe and addr[1] & 0xc0 == 0x80) or (prefix >= 8 and addr[0] == 0xff):
+            continue
+        hop = v6_pack(nexthop)
+        if hop[0] != 0xfe or hop[1] & 0xc0 != 0x80:
+            hop = originator
+        if hop != current_hop:
+            packet.extend(struct.pack("!16sHBB", hop, 0, 0, 255))
+            current_hop = hop
+        packet.extend(struct.pack("!16sHBB", addr, 0, prefix, metric))
     return bytes(packet)
 
 
@@ -286,7 +315,11 @@ def parse_ripng(data):
         link_local = addr[0] == 0xfe and addr[1] & 0xc0 == 0x80
         if metric == 255:
             nexthop = v6_unpack(addr) if link_local else "::"
-        elif prefix <= 128 and 1 <= metric <= RIP_INF and not link_local and addr[0] != 0xff:
+        elif cmd == 1 and len(data) == 24 and addr == bytes(16) and prefix == 0 and metric == RIP_INF:
+            return cmd, version, []
+        elif prefix <= 128 and (cmd == 1 or 1 <= metric <= RIP_INF):
+            if (prefix >= 10 and link_local) or (prefix >= 8 and addr[0] == 0xff):
+                continue
             dst, prefix = v6_network(v6_unpack(addr), prefix)
             entries.append((dst, prefix, nexthop, metric))
     return (cmd, version, entries) if entries else None
@@ -304,6 +337,7 @@ class Endpoint(object):
         self.addr = addr
         self.prefix = prefix
         self.ifindex = ifindex
+        self.pending_withdrawals = set()
         self.net = v4_network(addr, prefix) if afi == AFI_IP else v6_network(addr, prefix)
         self.tx = self._make_tx()
 
@@ -445,13 +479,17 @@ def rx_loop(afi, sock, by_index, table, state):
                 log("      %-32s metric=%-2d → %s" % ("%s/%d" % (dst, prefix), metric, action))
 
 
-def _full_table_entries(state, afi, iface, poison=False):
+def _full_table_entries(state, afi, iface, poison=False, withdrawals=None):
     nexthop = "0.0.0.0" if afi == AFI_IP else "::"
-    entries = [(ep.net[0], ep.net[1], nexthop, 1) for ep in state.endpoints
-               if ep.afi == afi and ep.iface != iface]
+    entries = []
+    if withdrawals is None:
+        entries = [(ep.net[0], ep.net[1], nexthop, 1) for ep in state.endpoints
+                   if ep.afi == afi and ep.iface != iface]
     with state.table.lock:
         for route in state.table.routes.values():
             if route.afi != afi or (route.iface == iface and not poison):
+                continue
+            if withdrawals is not None and (route.key not in withdrawals or route.metric != RIP_INF):
                 continue
             metric = RIP_INF if route.iface == iface else route.metric
             entries.append((route.dst, route.prefix, nexthop, metric))
@@ -466,6 +504,7 @@ class State(object):
 
     def __init__(self, update_interval, timeout, flush):
         self.update_interval = update_interval
+        self.tx_ready = threading.Condition()
         self.table = RouteTable(timeout, flush)
         self.endpoints = []
         self.sockets = []
@@ -477,14 +516,31 @@ STATE = None
 
 
 def tx_loop(ep, state):
-    """Periodic multicast; stop_event.wait() is a real sleep (fixes C1 busy-loop)."""
+    """Send periodic tables and coalesce timeout withdrawals between them."""
     log("[tx] %-5s (%s) ready; sending every %gs" % (ep.iface, ep.addr, state.update_interval))
     first = True
+    next_periodic = next_trigger = 0
     while True:
-        entries = _full_table_entries(state, ep.afi, ep.iface, poison=state.poison_reverse)
+        with state.tx_ready:
+            if STOP.is_set():
+                return
+            now = time.time()
+            due = min(next_periodic, next_trigger) if ep.pending_withdrawals else next_periodic
+            if now < due:
+                state.tx_ready.wait(due - now)
+                continue
+            # A due periodic update already includes every pending withdrawal.
+            withdrawals = None if now >= next_periodic else ep.pending_withdrawals
+            ep.pending_withdrawals = set()
+        entries = _full_table_entries(state, ep.afi, ep.iface, state.poison_reverse, withdrawals)
         if entries:
             try:
-                ep.send(entries)
+                if withdrawals is None:
+                    ep.send(entries)
+                else:
+                    # 25 RTEs fit a RIPv2 response and a minimum-MTU RIPng packet.
+                    for start in range(0, len(entries), 25):
+                        ep.send(entries[start:start + 25])
             except OSError as exc:
                 log("[tx] %s send failed: %s" % (ep.iface, exc))
             else:
@@ -493,13 +549,21 @@ def tx_loop(ep, state):
                         ep.iface, len(entries),
                         ", ".join("%s/%d m%d" % (d, p, m) for d, p, _nh, m in entries)))
                     first = False
-        if STOP.wait(state.update_interval):
-            return
+        if withdrawals is None:
+            next_periodic = time.time() + state.update_interval
+        elif entries:
+            next_trigger = time.time() + random.uniform(1, 5)
 
 
 def aging_loop(state):
     while True:
-        state.table.expire()
+        expired = state.table.expire()
+        if expired:
+            with state.tx_ready:
+                for ep in state.endpoints:
+                    ep.pending_withdrawals.update(route.key for route in expired
+                                                  if route.afi == ep.afi and route.iface != ep.iface)
+                state.tx_ready.notify_all()
         if STOP.wait(1.0):
             return
 
@@ -625,6 +689,8 @@ def main(argv=None):
         log("\nCtrl+C received; exiting")
         STOP.set()
     finally:
+        with state.tx_ready:
+            state.tx_ready.notify_all()
         time.sleep(0.3)
         for ep in state.endpoints:
             ep.close()
